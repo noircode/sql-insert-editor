@@ -9,6 +9,9 @@ Everything runs in your browser. SQL is never executed, uploaded or sent to any 
  Paste INSERT SQL ──▶ Parse ──▶ Edit in grid ──▶ Generated SQL ──▶ Copy / Download
 ```
 
+Try it now on browser:
+https://sql-insert-editor.pages.dev/
+
 ## Contents
 
 - [Features](#features)
