@@ -1,12 +1,9 @@
 # SQL Insert Editor
 
-Edit SQL Server `INSERT … VALUES` statements in a spreadsheet-style grid instead of hunting through a long SQL string.
+Edit SQL Server, PostgreSQL and MySQL `INSERT … VALUES` statements in a spreadsheet-style grid instead of hunting through a long SQL string.
 
 Paste your INSERT statements, parse them, change cells by row and column name, and copy or download the regenerated SQL.
 Everything runs in your browser. SQL is never executed, uploaded or sent to any service, and no database connection is needed.
-
-Try it now:
-https://sql-insert-editor.pages.dev/
 
 ```
  Paste INSERT SQL ──▶ Parse ──▶ Edit in grid ──▶ Generated SQL ──▶ Copy / Download
@@ -30,11 +27,11 @@ https://sql-insert-editor.pages.dev/
 
 **Editing**
 - Grid with the real SQL column names as headers and a separate row-number column
-- Excel-style editing: arrow-key navigation, type to replace, Tab/Enter to commit and move on, range selection, copy, cut and paste (Tabulator for rendering, custom selection and keyboard layer)
+- Excel-style editing: arrow-key navigation, type to replace, Tab/Enter to commit and move on, range selection, copy, cut and paste (a custom canvas grid)
 - Undo, redo and reset to the originally parsed data (reset is itself undoable)
 - Add, insert above/below, duplicate and delete rows
 - Bulk find and replace in text cells, optionally limited to one column
-- Quick search across all cells, per-column filters, column sorting and resizing
+- Search all cells or one column, column sorting (arrow in the header) and column resizing (drag the header edge; double-click to fit)
 - Virtual scrolling for large INSERT statements
 
 **SQL correctness**
@@ -105,6 +102,9 @@ Handy details:
 | Ctrl+A, Ctrl+Space, Shift+Space | Select all, column, row |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste (tab-separated, works with Excel and Google Sheets). One value pasted onto a selection fills it |
 | Delete / Backspace | Set the selected cells to `NULL` |
+| Click a row number / column header | Select the whole row / column (Shift extends) |
+| Header arrow icon | Sort ascending, descending, off |
+| Drag a header edge / double-click it | Resize / fit the column |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 
 ## Cell editing rules
@@ -128,6 +128,23 @@ When you open a string cell for editing, quotes are shown automatically if the p
 (empty, `NULL`, or starting with `'`, `N'` or `=`), so what you see always parses back to the same value.
 Invalid input (unbalanced parentheses in an expression, an unterminated `'string`) is rejected with a message and the cell is left unchanged.
 The same rules apply to pasted text. Pasting never adds rows or columns: anything beyond the grid edge is ignored.
+
+## Dialects
+
+Pick **Auto-detect** (default), **SQL Server**, **PostgreSQL** or **MySQL** in the toolbar. The dialect decides how SQL is read and, more importantly, how an edited value is written back.
+
+| | SQL Server | PostgreSQL | MySQL |
+|---|---|---|---|
+| Identifiers | `[name]`, `"name"` | `"name"` | `` `name` `` |
+| Strings | `'it''s'`, `N'…'` | `'it''s'`, `E'a\nb'`, `$$text$$`, `$tag$text$tag$` | `'it\'s'`, `"text"`, `N'…'` (backslash escapes) |
+| Edited string containing `\` | written as is | written as `E'…'` with doubled backslashes | written with doubled backslashes |
+| Binary | `0xAB12` | not recognised (kept as an expression) | `0xAB12` (`X'4D'` is kept as an expression) |
+| Comments | `--`, nested `/* */` | `--`, nested `/* */` | `-- `, `#`, `/* */` |
+| Other | `GO`, SSMS output format, `CAST(...)` editing | `::type` casts and `ARRAY[...]` are kept as expressions | `VALUE` accepted as `VALUES` |
+
+How auto-detect works: backticks mean MySQL; `[name]`, `N'…'` or `GO` mean SQL Server; `E'…'`, `$$` or `::type` mean PostgreSQL. The first dialect that parses without errors wins. Plain SQL with none of these is assumed to be SQL Server and you get a note, because strings with backslashes differ between databases. If you use PostgreSQL or MySQL, pick it explicitly. Changing the dialect re-parses the input (after asking if you have unsaved edits).
+
+The *SSMS Generate Scripts* output format is only offered for SQL Server. Unchanged values always keep their original text, whatever the dialect.
 
 ## SSMS "Generate Scripts" format
 
@@ -168,6 +185,7 @@ If parsing fails, the previous grid stays in place and the errors are listed.
 
 ```
 src/
+  grid/                  Pure grid logic: layout.ts (geometry, scrolling), navigation.ts (keyboard)
   core/                  Pure TypeScript, no Vue, easy to test
     types.ts             SqlValue, EditableRow, InsertStatement, ParseResult, ...
     tokenizer.ts         T-SQL lexer (strings, brackets, comments, numbers, binary)
@@ -179,7 +197,7 @@ src/
   components/
     CodeEditor.vue       CodeMirror 6 wrapper (highlighting, read-only, error lines)
     SqlInputEditor.vue   Original SQL panel
-    SqlDataGrid.vue      Tabulator grid, cell formatter/editor, clipboard
+    SqlDataGrid.vue      Canvas grid: drawing, selection, editing, clipboard
     SqlOutputEditor.vue  Generated SQL panel (copy, download, options)
     ParseErrorPanel.vue  Error and warning list
     FindReplaceDialog.vue
@@ -206,8 +224,7 @@ Original values are stored per row, which is how modified cells are detected, in
 **Parser.** A hand-written tokenizer plus a recursive-descent parser. It never splits on commas or uses regular expressions
 on the whole statement, so punctuation inside strings, brackets and comments cannot confuse it.
 
-**Grid.** Tabulator renders only visible rows. Cell values stay `SqlValue` objects inside the grid and are formatted and edited through custom
-formatter/editor functions. The grid reports edits to the state, which owns the data.
+**Grid.** The grid is drawn on one `<canvas>`; only the visible cells are painted (a few hundred per frame), so 10,000 rows x 89 columns cost the same as 20 rows. Scrollbars are native (a tall spacer with the canvas pinned on top). Scrolling, selection and keyboard navigation are computed in `src/grid/` (pure, unit-tested), which is why an arrow key always moves the selected cell and scrolls only as far as needed. A single `<input>` is positioned over the active cell for editing. The grid reports edits to the state, which owns the data.
 
 ## Testing
 
@@ -222,10 +239,35 @@ the cell editing rules, undo/redo/reset, row operations and find & replace.
 
 Parser and serializer tests run in plain Node without Vue or a browser.
 
+## Performance
+
+Measured in headless Chromium with 10,000 rows x 89 columns (a 35 MB SQL file; `e2e/` has the scripts):
+
+| Action | Time |
+|---|---|
+| Parse and show the grid | about 3 to 5 s (once; a progress overlay is shown) |
+| Arrow key (handler) / frame while holding it | 0.3 ms / 16.7 ms (the display's refresh rate) |
+| Scroll jumps | 16.7 ms per frame |
+| Edit a cell, undo, redo | a few ms |
+| Clear a 10,000-cell column (Delete) / undo | about 100 ms / 30 ms |
+| Sort 10,000 rows | about 100 to 200 ms |
+| Search 890,000 cells | about 0.5 to 1 s |
+| Build the complete 35 MB SQL for Copy or Download | about 100 ms |
+
+How it stays fast:
+- The grid is canvas-drawn (see above) instead of one DOM element per cell.
+- The generated SQL panel shows a **preview of the first 200 rows**; Copy and Download build the complete SQL when you click them.
+- Input larger than about 1.5 MB is parsed without being loaded into the text editor (CodeMirror is slow with such long lines). Use **Import .sql** for big files.
+- Editor colours use CSS variables, so switching theme does not re-render the code editors.
+
+WebAssembly was not needed: the parser, serializer and state take milliseconds; the earlier slowness was DOM rendering.
+
 ## Known limitations
 
-- Only SQL Server (T-SQL) is supported. The dialect dropdown shows that single option.
-- The grid and UI have been type-checked and built, but they are not covered by automated browser tests. Please check keyboard navigation, selection and multi-cell paste in your browser, and report anything odd.
+- Dialect support covers literals and identifiers only. Statement options such as `ON CONFLICT`, `ON DUPLICATE KEY UPDATE`, `RETURNING`, `INSERT IGNORE`, `OVERRIDING` and `INSERT … SET` are reported as errors. MySQL's `NO_BACKSLASH_ESCAPES` mode is not supported (backslashes are always treated as escapes in MySQL strings).
+- Browser checks live in `e2e/` (optional, run by hand). Unit tests (`npm test`) cover the logic, not the drawing.
+- The grid is a canvas, so screen readers cannot read individual cells (the grid has a label and exposes the active cell position only).
+- Memory: a 35 MB input with 890,000 cells uses roughly 600 MB of browser memory. Close the tab or use New session to release it.
 - Sorting and filtering change only the view. The generated SQL keeps the original row order.
 - Columns cannot be reordered, so output always matches the input column order.
 - Comments in the input are not preserved in the generated SQL.

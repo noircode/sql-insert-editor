@@ -1,5 +1,6 @@
 import type { EditableRow, InsertStatement, ParseIssue, ParseOptions, ParseResult, SqlValue } from './types'
-import { SqlSyntaxError, tokenize, unescapeString, unquoteIdentifier, type Token } from './tokenizer'
+import { SqlSyntaxError, tokenize, unquoteIdentifier, type Token } from './tokenizer'
+import { DIALECT_LABEL, type Dialect } from './types'
 
 let nextId = 1
 export const newId = () => nextId++
@@ -15,10 +16,12 @@ const kw = (t: Token | undefined, word: string) => !!t && t.type === 'word' && t
  */
 export function parseInserts(sql: string, opts: ParseOptions = {}): ParseResult {
   const mergeConsecutive = opts.mergeConsecutive ?? true
-  const result: ParseResult = { sourceStyle: 'standard', sawGo: false, statements: [], errors: [], warnings: [] }
+  const dialect = opts.dialect ?? 'tsql'
+  const isGo = (t: Token | undefined) => dialect === 'tsql' && kw(t, 'GO')
+  const result: ParseResult = { dialect, sourceStyle: 'standard', sawGo: false, statements: [], errors: [], warnings: [] }
   let tokens: Token[]
   try {
-    const lexed = tokenize(sql)
+    const lexed = tokenize(sql, dialect)
     tokens = lexed.tokens
     if (lexed.commentCount > 0) {
       result.warnings.push({
@@ -44,13 +47,13 @@ export function parseInserts(sql: string, opts: ParseOptions = {}): ParseResult 
       p++
       continue
     }
-    if (kw(tokens[p], 'GO')) { // SSMS batch separator
+    if (isGo(tokens[p])) { // SSMS batch separator
       result.sawGo = true
       p++
       continue
     }
     try {
-      const { statement, next, semi, into } = parseOne(sql, tokens, p)
+      const { statement, next, semi, into } = parseOne(sql, tokens, p, dialect)
       parsed.push(statement)
       if (semi || into || statement.rows.length !== 1) ssmsLike = false
       p = next
@@ -59,7 +62,7 @@ export function parseInserts(sql: string, opts: ParseOptions = {}): ParseResult 
       result.errors.push(toIssue(e))
       // Recover at the next top-level semicolon / INSERT / GO so later statements are still checked.
       p++
-      while (p < tokens.length && tokens[p].text !== ';' && !kw(tokens[p], 'INSERT') && !kw(tokens[p], 'GO')) p++
+      while (p < tokens.length && tokens[p].text !== ';' && !kw(tokens[p], 'INSERT') && !isGo(tokens[p])) p++
       if (p >= tokens.length || result.errors.length >= 20) break
     }
   }
@@ -91,15 +94,15 @@ export function parseInserts(sql: string, opts: ParseOptions = {}): ParseResult 
       line: 1, column: 1, offset: 0,
     })
   }
-  for (const st of result.statements) {
+  if (parsed.length > 0 && ssmsLike && dialect === 'tsql') result.sourceStyle = 'ssms'
+  if (result.sourceStyle !== 'ssms') for (const st of result.statements) {
     if (st.rows.length > 1000) {
       result.warnings.push({
-        message: `${st.tableRaw} has ${st.rows.length} rows. SQL Server allows at most 1000 row constructors per VALUES clause; use "Rows per INSERT" or the SSMS output style.`,
+        message: `${st.tableRaw} has ${st.rows.length} rows. SQL Server allows at most 1000 row constructors per VALUES clause; use "Rows per INSERT" or (SQL Server) the SSMS output style.`,
         line: st.line, column: 1, offset: 0,
       })
     }
   }
-  if (parsed.length > 0 && ssmsLike) result.sourceStyle = 'ssms'
 
   if (result.statements.length === 0 && result.errors.length === 0) {
     result.errors.push({ message: 'No INSERT statement found.', line: 1, column: 1, offset: 0, hint: 'Paste one or more INSERT … VALUES statements.' })
@@ -115,7 +118,7 @@ const toIssue = (e: SqlSyntaxError): ParseIssue => ({
   hint: e.hint,
 })
 
-function parseOne(sql: string, t: Token[], start: number): { statement: InsertStatement; next: number; semi: boolean; into: boolean } {
+function parseOne(sql: string, t: Token[], start: number, dialect: Dialect): { statement: InsertStatement; next: number; semi: boolean; into: boolean } {
   let p = start
   const first = t[p]
   if (!kw(first, 'INSERT')) {
@@ -123,6 +126,9 @@ function parseOne(sql: string, t: Token[], start: number): { statement: InsertSt
   }
   p++
   if (kw(t[p], 'TOP')) throw new SqlSyntaxError('INSERT TOP (...) is not supported.', t[p])
+  if (dialect === 'mysql' && ['IGNORE', 'LOW_PRIORITY', 'DELAYED', 'HIGH_PRIORITY'].includes(t[p]?.text.toUpperCase() ?? '')) {
+    throw new SqlSyntaxError(`INSERT ${t[p].text.toUpperCase()} is not supported.`, t[p], 'Remove the modifier, edit, then add it back.')
+  }
   const into = kw(t[p], 'INTO')
   if (into) p++
 
@@ -174,7 +180,7 @@ function parseOne(sql: string, t: Token[], start: number): { statement: InsertSt
     throw new SqlSyntaxError(`INSERT … ${t[p].text.toUpperCase()} is not supported: there are no literal values to show in a grid.`, t[p])
   }
   if (kw(t[p], 'DEFAULT')) throw new SqlSyntaxError('INSERT … DEFAULT VALUES is not supported.', t[p])
-  if (!kw(t[p], 'VALUES')) throw new SqlSyntaxError('Expected VALUES.', t[p] ?? first)
+  if (!kw(t[p], 'VALUES') && !(dialect === 'mysql' && kw(t[p], 'VALUE'))) throw new SqlSyntaxError('Expected VALUES.', t[p] ?? first)
   p++
 
   // ---- rows ----
@@ -190,8 +196,8 @@ function parseOne(sql: string, t: Token[], start: number): { statement: InsertSt
       let depth = 0
       while (p < t.length) {
         const x = t[p]
-        if (x.type === 'punct' && x.text === '(') depth++
-        else if (x.type === 'punct' && x.text === ')') {
+        if (x.type === 'punct' && (x.text === '(' || x.text === '[')) depth++
+        else if (x.type === 'punct' && (x.text === ')' || x.text === ']')) {
           if (depth === 0) break
           depth--
         } else if (x.type === 'punct' && x.text === ',' && depth === 0) break
@@ -222,7 +228,10 @@ function parseOne(sql: string, t: Token[], start: number): { statement: InsertSt
   }
 
   // The semicolon is optional (SSMS scripts have none); the next statement may follow directly.
-  if (t[p] && t[p].text !== ';' && !kw(t[p], 'INSERT') && !kw(t[p], 'GO')) {
+  if (t[p] && (kw(t[p], 'ON') || kw(t[p], 'RETURNING'))) {
+    throw new SqlSyntaxError(`"${t[p].text.toUpperCase()}" clauses after VALUES are not supported (ON CONFLICT, ON DUPLICATE KEY UPDATE, RETURNING).`, t[p], 'Remove the clause, edit, then add it back.')
+  }
+  if (t[p] && t[p].text !== ';' && !kw(t[p], 'INSERT') && !(dialect === 'tsql' && kw(t[p], 'GO'))) {
     throw new SqlSyntaxError(`Unexpected "${t[p].text}" after the VALUES list.`, t[p], 'Terminate the statement with ";" or remove the extra syntax.')
   }
   const semi = t[p]?.text === ';'
@@ -231,6 +240,7 @@ function parseOne(sql: string, t: Token[], start: number): { statement: InsertSt
   return {
     statement: {
       id: newId(),
+      dialect,
       tableRaw,
       columnsRaw,
       columns: columnsRaw ? columnsRaw.map(unquoteIdentifier) : Array.from({ length: width }, (_, i) => `Col ${i + 1}`),
@@ -248,10 +258,10 @@ function classify(sql: string, f: Token[]): SqlValue {
   const raw = sql.slice(f[0].offset, f[f.length - 1].end)
   if (f.length === 1) {
     const x = f[0]
-    if (x.type === 'string') return { kind: 'string', value: unescapeString(x.text), raw }
-    if (x.type === 'unicode') return { kind: 'unicode', value: unescapeString(x.text), raw }
-    if (x.type === 'number') return { kind: 'number', value: x.text, raw }
-    if (x.type === 'binary') return { kind: 'binary', value: x.text, raw }
+    if (x.type === 'string') return { kind: 'string', value: x.value ?? '', raw }
+    if (x.type === 'unicode') return { kind: 'unicode', value: x.value ?? '', raw }
+    if (x.type === 'number') return { kind: 'number', value: raw, raw }
+    if (x.type === 'binary') return { kind: 'binary', value: raw, raw }
     if (kw(x, 'NULL')) return { kind: 'null', value: 'NULL', raw }
   }
   // Signed number: -2.75 / +3 (possibly written as "- 2.75")
@@ -260,4 +270,40 @@ function classify(sql: string, f: Token[]): SqlValue {
   }
   // Anything else (GETDATE(), NEWID(), CAST(...), 'a' + 'b', DEFAULT, ...) is kept verbatim and never evaluated.
   return { kind: 'expression', value: raw, raw }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dialect auto-detection
+// ---------------------------------------------------------------------------------------------
+
+/** Cheap hints about which dialect wrote the SQL. Only used to decide which dialect to try first. */
+function dialectOrder(sql: string): { order: Dialect[]; hinted: boolean } {
+  if (/`/.test(sql)) return { order: ['mysql', 'postgres', 'tsql'], hinted: true }
+  if (/(^|[^\w\\])N'|\[[A-Za-z_][^\]\r\n]*\]/.test(sql) || /^\s*GO\s*$/im.test(sql)) return { order: ['tsql', 'postgres', 'mysql'], hinted: true }
+  if (/(^|[^\w])E'|\$\$|\$[A-Za-z_]\w*\$|::[A-Za-z]/.test(sql)) return { order: ['postgres', 'mysql', 'tsql'], hinted: true }
+  return { order: ['tsql', 'postgres', 'mysql'], hinted: false }
+}
+
+/**
+ * Parse with an explicit dialect, or with 'auto': try the most likely dialect first and take the first
+ * one that parses without errors. If none does, the errors of the attempt that got furthest are reported.
+ */
+export function parseWithDialect(sql: string, choice: Dialect | 'auto', opts: ParseOptions = {}): ParseResult {
+  if (choice !== 'auto') return parseInserts(sql, { ...opts, dialect: choice })
+  const { order, hinted } = dialectOrder(sql)
+  let best: ParseResult | null = null
+  for (const d of order) {
+    const r = parseInserts(sql, { ...opts, dialect: d })
+    if (r.errors.length === 0) {
+      if (!hinted) {
+        r.warnings.push({
+          message: `No dialect-specific syntax found, so ${DIALECT_LABEL[d]} was assumed. If this is PostgreSQL or MySQL, pick it in the Dialect menu: string escaping differs (for example backslashes).`,
+          line: 1, column: 1, offset: 0,
+        })
+      }
+      return r
+    }
+    if (!best || r.errors[0].offset > best.errors[0].offset) best = r
+  }
+  return best!
 }

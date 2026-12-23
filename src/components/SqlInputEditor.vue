@@ -4,11 +4,14 @@ import CodeEditor from './CodeEditor.vue'
 import ParseErrorPanel from './ParseErrorPanel.vue'
 import type { ParseIssue } from '../core/types'
 
-const props = defineProps<{ merge: boolean; modelValue: string; errors: ParseIssue[]; warnings: ParseIssue[]; dark: boolean }>()
+const props = defineProps<{ merge: boolean; modelValue: string; errors: ParseIssue[]; warnings: ParseIssue[] }>()
 const emit = defineEmits<{ 'update:merge': [boolean]; 'update:modelValue': [string]; parse: []; clear: []; sample: [] }>()
 
 const editor = ref<InstanceType<typeof CodeEditor>>()
 const fileInput = ref<HTMLInputElement>()
+/** CodeMirror struggles with tens of megabytes; larger input is parsed without being shown. */
+const LARGE = 1_500_000
+const isLarge = computed(() => props.modelValue.length > LARGE)
 const errorLines = computed(() => props.errors.map((e) => e.line))
 
 async function importFile(e: Event) {
@@ -34,7 +37,11 @@ async function importFile(e: Event) {
       <button class="btn btn-primary" :disabled="!modelValue.trim()" title="Ctrl+Enter" @click="$emit('parse')">Parse SQL</button>
     </header>
     <div class="min-h-0 flex-1" @keydown.ctrl.enter.prevent="$emit('parse')" @keydown.meta.enter.prevent="$emit('parse')">
-      <CodeEditor ref="editor" :model-value="modelValue" :dark="dark" :error-lines="errorLines" @update:model-value="emit('update:modelValue', $event)" />
+      <div v-if="isLarge" class="flex h-full flex-col items-center justify-center gap-1 text-center text-mute">
+        <p class="text-fg">Large input loaded ({{ (modelValue.length / 1048576).toFixed(1) }} MB)</p>
+        <p>It is not shown in the editor to keep the app responsive. Press <b class="text-fg">Parse SQL</b>, or <b class="text-fg">Clear</b> to start over.</p>
+      </div>
+      <CodeEditor v-else ref="editor" :model-value="modelValue" :error-lines="errorLines" @update:model-value="emit('update:modelValue', $event)" />
     </div>
     <ParseErrorPanel :errors="errors" :warnings="warnings" @jump="(e) => editor?.reveal(e.offset)" />
   </section>

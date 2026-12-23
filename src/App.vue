@@ -8,6 +8,7 @@ import FindReplaceDialog from './components/FindReplaceDialog.vue'
 import { useSqlEditorState } from './composables/useSqlEditorState'
 import { SAMPLE_SQL } from './sample'
 import { valuesEqual } from './core/serializer'
+import { DIALECT_LABEL } from './core/types'
 
 const st = useSqlEditorState()
 
@@ -20,11 +21,32 @@ watch(dark, (d) => {
 
 // ---------- confirmations ----------
 const confirmDiscard = (what: string) => !st.dirty.value || window.confirm(`You have unsaved edits. ${what} and lose them?`)
-function parse() {
+async function parse() {
   if (!confirmDiscard('Parsing again will replace the grid')) return
-  if (st.parse()) { // output defaults to the style of the pasted SQL
-    outputStyle.value = st.sourceStyle.value
-    goSeparator.value = st.sawGo.value
+  await parseNow() // output defaults to the style of the pasted SQL
+}
+function setDialect(v: string) {
+  const prev = st.dialectChoice.value
+  st.dialectChoice.value = v as typeof prev
+  if (!st.hasData.value) return
+  if (!confirmDiscard('Changing the dialect re-parses the SQL and replaces the grid')) {
+    st.dialectChoice.value = prev
+    return
+  }
+  parseNow()
+}
+const busy = ref('')
+async function parseNow() {
+  const kb = st.inputSql.value.length / 1024
+  busy.value = kb > 300 ? `Parsing ${(kb / 1024).toFixed(1)} MB…` : ''
+  if (busy.value) await new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0))) // let the overlay paint first
+  try {
+    if (st.parse()) {
+      outputStyle.value = st.sourceStyle.value
+      goSeparator.value = st.sawGo.value
+    }
+  } finally {
+    busy.value = ''
   }
 }
 function clearInput() {
@@ -47,15 +69,21 @@ const outputStyle = ref<'standard' | 'ssms'>('standard')
 const goSeparator = ref(false)
 const selectedOnly = ref(false)
 const selectedIds = ref<number[]>([])
+/** The on-screen output is a preview of the first rows; Copy and Download build the complete SQL on demand. */
+const PREVIEW_ROWS = 200
+const previewTotal = ref(0)
 let timer: ReturnType<typeof setTimeout> | undefined
+const outOpts = () => ({
+  rowsPerInsert: rowsPerInsert.value || null,
+  style: st.dialect.value === 'tsql' ? outputStyle.value : ('standard' as const),
+  goSeparator: goSeparator.value,
+  onlyRowIds: selectedOnly.value ? new Set(selectedIds.value) : null,
+})
+const fullSql = () => st.generate(outOpts())
 function regenerate() {
   try {
-    outputSql.value = st.generate({
-      rowsPerInsert: rowsPerInsert.value || null,
-      style: outputStyle.value,
-      goSeparator: goSeparator.value,
-      onlyRowIds: selectedOnly.value ? new Set(selectedIds.value) : null,
-    })
+    outputSql.value = st.generate({ ...outOpts(), maxRows: PREVIEW_ROWS })
+    previewTotal.value = selectedOnly.value ? selectedIds.value.length : st.items.value.reduce((n, x) => n + x.rows.length, 0)
     genError.value = ''
   } catch (e) {
     genError.value = (e as Error).message
@@ -65,9 +93,9 @@ function regenerate() {
   for (const r of s?.rows ?? []) r.cells.forEach((c, i) => { if (!r.origin || !valuesEqual(r.origin[i], c)) n++ })
   modifiedCount.value = n
 }
-watch([st.revision, rowsPerInsert, selectedOnly, selectedIds, st.activeStmt, outputStyle, goSeparator], () => {
+watch([st.revision, rowsPerInsert, selectedOnly, () => (selectedOnly.value ? selectedIds.value : null), st.activeStmt, outputStyle, goSeparator], () => {
   clearTimeout(timer)
-  timer = setTimeout(regenerate, st.items.value.reduce((n, s) => n + s.rows.length, 0) > 2000 ? 250 : 60)
+  timer = setTimeout(regenerate, 80)
 })
 
 // ---------- statements / grid wiring ----------
@@ -128,6 +156,7 @@ const outStyle = computed(() => ({ height: outputExpanded.value ? '60vh' : outpu
     <AppToolbar
       :dark="dark" :can-undo="st.canUndo.value" :can-redo="st.canRedo.value" :dirty="st.dirty.value"
       :status="status" :edited-count="modifiedCount"
+      :dialect-choice="st.dialectChoice.value" :detected="st.hasData.value ? DIALECT_LABEL[st.dialect.value] : ''" @update:dialect="setDialect"
       @undo="st.undo" @redo="st.redo" @reset="resetEdits" @new-session="newSession" @toggle-theme="dark = !dark"
     />
 
@@ -135,8 +164,7 @@ const outStyle = computed(() => ({ height: outputExpanded.value ? '60vh' : outpu
       <!-- Input -->
       <div v-if="inputOpen" class="shrink-0 border-b border-line" :style="{ height: inputH + 'px' }">
         <SqlInputEditor
-          v-model="st.inputSql.value" v-model:merge="st.mergeSame.value" :errors="st.errors.value" :warnings="st.warnings.value" :dark="dark"
-          @parse="parse" @clear="clearInput" @sample="st.inputSql.value = SAMPLE_SQL"
+          v-model="st.inputSql.value" v-model:merge="st.mergeSame.value" :errors="st.errors.value" :warnings="st.warnings.value"  @parse="parse" @clear="clearInput" @sample="st.inputSql.value = SAMPLE_SQL"
         />
       </div>
       <div class="flex h-5 shrink-0 cursor-row-resize items-center gap-2 border-b border-line bg-raised px-3 text-[11px] text-mute" @pointerdown.self="drag('in', $event)">
@@ -157,7 +185,6 @@ const outStyle = computed(() => ({ height: outputExpanded.value ? '60vh' : outpu
           <div class="min-h-0 flex-1">
             <SqlDataGrid
               :statement="stmt" :stmt-index="st.activeStmt.value" :grid-revision="st.gridRevision.value" :modified-count="modifiedCount"
-              :is-modified="st.isModified" :original-text="st.originalText"
               @edit="onEdit" @selection="selectedIds = $event" @error="showToast"
               @insert-row="(id, where) => st.insertRow(st.activeStmt.value, id, where)"
               @duplicate="st.duplicateRows(st.activeStmt.value, $event)"
@@ -180,12 +207,15 @@ const outStyle = computed(() => ({ height: outputExpanded.value ? '60vh' : outpu
       <div v-if="outputOpen" class="shrink-0" :style="outStyle">
         <SqlOutputEditor
           v-model:rows-per-insert="rowsPerInsert" v-model:selected-only="selectedOnly" v-model:style="outputStyle" v-model:go="goSeparator"
-          :sql="outputSql" :dark="dark" :error="genError" :selected-count="selectedIds.length" :expanded="outputExpanded"
+          :sql="outputSql" :get-full-sql="fullSql" :total-rows="previewTotal" :preview-rows="PREVIEW_ROWS" :dialect="st.dialect.value" :error="genError" :selected-count="selectedIds.length" :expanded="outputExpanded"
           @toggle-expand="outputExpanded = !outputExpanded"
         />
       </div>
     </div>
 
+    <div v-if="busy" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50" role="status">
+      <div class="rounded border border-line bg-panel px-5 py-3 text-[13px] shadow-xl">{{ busy }} <span class="text-mute">The grid appears when it is done.</span></div>
+    </div>
     <FindReplaceDialog v-if="showFR && stmt" :columns="stmt.columns" :result="frResult" @apply="applyFR" @close="showFR = false" />
     <div v-if="toast" class="fixed bottom-4 left-1/2 z-50 max-w-md -translate-x-1/2 rounded border border-bad bg-panel px-3 py-2 text-bad shadow-lg" role="alert">{{ toast }}</div>
   </div>

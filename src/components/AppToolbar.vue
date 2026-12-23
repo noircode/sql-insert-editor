@@ -1,16 +1,20 @@
 <script setup lang="ts">
-defineProps<{ dark: boolean; canUndo: boolean; canRedo: boolean; dirty: boolean; status: 'empty' | 'ready' | 'error'; editedCount: number }>()
-defineEmits<{ undo: []; redo: []; reset: []; newSession: []; toggleTheme: [] }>()
+defineProps<{ dialectChoice: string; detected: string; dark: boolean; canUndo: boolean; canRedo: boolean; dirty: boolean; status: 'empty' | 'ready' | 'error'; editedCount: number }>()
+defineEmits<{ 'update:dialect': [string]; undo: []; redo: []; reset: []; newSession: []; toggleTheme: [] }>()
 </script>
 
 <template>
   <header class="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-panel px-3">
     <h1 class="mr-2 text-[13px] font-semibold tracking-tight">SQL Insert Editor</h1>
-    <label class="flex items-center gap-1 text-mute">
+    <label class="flex items-center gap-1 text-mute" title="How strings and identifiers are read and written. Auto-detect looks at the pasted SQL.">
       Dialect
-      <select class="field" aria-label="SQL dialect" title="Additional dialects are not implemented yet">
-        <option>SQL Server (T-SQL)</option>
+      <select class="field" aria-label="SQL dialect" :value="dialectChoice" @change="$emit('update:dialect', ($event.target as HTMLSelectElement).value)">
+        <option value="auto">Auto-detect</option>
+        <option value="tsql">SQL Server</option>
+        <option value="postgres">PostgreSQL</option>
+        <option value="mysql">MySQL</option>
       </select>
+      <span v-if="detected" class="text-fg">{{ dialectChoice === 'auto' ? 'detected: ' : '' }}{{ detected }}</span>
     </label>
     <span class="mx-1 h-4 w-px bg-line" />
     <button class="btn" :disabled="!canUndo" title="Undo (Ctrl+Z)" @click="$emit('undo')">Undo</button>

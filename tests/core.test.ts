@@ -240,3 +240,147 @@ describe('SSMS Generate Scripts format', () => {
     expect(e.ok && e.value.value).toBe('GETDATE()')
   })
 })
+
+import { parseWithDialect } from '../src/core/parser'
+import { quoteString } from '../src/core/serializer'
+import type { Dialect } from '../src/core/types'
+
+const parseD = (sql: string, d: Dialect) => {
+  const r = parseInserts(sql, { dialect: d })
+  expect(r.errors).toEqual([])
+  return r
+}
+
+describe('PostgreSQL', () => {
+  it('parses quoted identifiers, ::casts, arrays and dollar-quoted strings', () => {
+    const r = parseD(`INSERT INTO "public"."Users" ("Id", "Tags", "Bio", "Born") VALUES (1, ARRAY['a','b'], $$it's, ok$$, '2020-01-01'::date);`, 'postgres')
+    const s = r.statements[0]
+    expect(s.columns).toEqual(['Id', 'Tags', 'Bio', 'Born'])
+    expect(s.rows[0].cells.map((c) => c.kind)).toEqual(['number', 'expression', 'string', 'expression'])
+    expect(s.rows[0].cells[2].value).toBe("it's, ok")
+  })
+  it('reads E\'..\' backslash escapes and writes backslashes safely', () => {
+    const c = parseD("INSERT INTO t (a) VALUES (E'line1\\nline2 \\\\ it''s');", 'postgres').statements[0].rows[0].cells[0]
+    expect(c.value).toBe("line1\nline2 \\ it's")
+    expect(quoteString('C:\\temp', 'postgres')).toBe("E'C:\\\\temp'")
+    expect(quoteString("it's", 'postgres')).toBe("'it''s'")
+  })
+  it('does not treat N\'..\' or 0x.. specially and rejects ON CONFLICT / RETURNING', () => {
+    expect(parseD("INSERT INTO t (a) VALUES (0xAB);", 'postgres').statements[0].rows[0].cells[0].kind).toBe('expression')
+    const r = parseInserts("INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING;", { dialect: 'postgres' })
+    expect(r.errors[0].message).toMatch(/ON CONFLICT/)
+  })
+  it('round-trips unchanged and ignores the SSMS style', () => {
+    const sql = `INSERT INTO "public"."t"\n    ("a", "b")\nVALUES\n    (1, E'x\\ny'),\n    (2, $$z$$);`
+    const st = parseD(sql, 'postgres').statements
+    expect(serializeAll(st)).toBe(sql)
+    expect(serializeAll(st, { style: 'ssms' })).toBe(sql)
+  })
+  it('edit rules: backslash text is stored and written as E\'..\'', () => {
+    const prev: SqlValue = { kind: 'string', value: 'a' }
+    const r = parseEditorText('C:\\temp\\x', prev, 'postgres')
+    expect(r.ok && serializeValue(r.value, 'postgres')).toBe("E'C:\\\\temp\\\\x'")
+    expect(parseEditorText('0xAB', { kind: 'number', value: '1' }, 'postgres')).toMatchObject({ ok: true, value: { kind: 'string' } })
+  })
+})
+
+describe('MySQL', () => {
+  it('parses backtick identifiers, backslash escapes and double-quoted strings', () => {
+    const r = parseD("INSERT INTO `shop`.`order items` (`id`, `note`, `tag`) VALUES (1, 'it\\'s a \\\\ test\\n', \"dq \"\"x\"\"\");", 'mysql')
+    const s = r.statements[0]
+    expect(s.tableRaw).toBe('`shop`.`order items`')
+    expect(s.columns).toEqual(['id', 'note', 'tag'])
+    expect(s.rows[0].cells[1].value).toBe("it's a \\ test\n")
+    expect(s.rows[0].cells[2].value).toBe('dq "x"')
+  })
+  it('handles # and -- comments, VALUE, hex and unsupported modifiers', () => {
+    const r = parseD("# c\n-- c2\nINSERT INTO t (a, b) VALUE (0xAB, X'4D');", 'mysql')
+    expect(r.warnings[0].message).toMatch(/2 SQL comment/)
+    expect(r.statements[0].rows[0].cells.map((c) => c.kind)).toEqual(['binary', 'expression'])
+    expect(parseInserts('INSERT IGNORE INTO t (a) VALUES (1);', { dialect: 'mysql' }).errors[0].message).toMatch(/IGNORE/)
+    expect(parseInserts('INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = 2;', { dialect: 'mysql' }).errors[0].message).toMatch(/ON DUPLICATE/)
+  })
+  it('writes edited strings with doubled backslashes and quotes, and round-trips', () => {
+    expect(quoteString("a\\b'c", 'mysql')).toBe("'a\\\\b''c'")
+    const sql = "INSERT INTO `t`\n    (`a`)\nVALUES\n    ('x\\'y'),\n    (N'z');"
+    expect(serializeAll(parseD(sql, 'mysql').statements)).toBe(sql)
+    const r = parseEditorText("it's\\ok", { kind: 'string', value: '' }, 'mysql')
+    const out = r.ok ? serializeValue(r.value, 'mysql') : ''
+    expect(parseD(`INSERT INTO t (a) VALUES (${out});`, 'mysql').statements[0].rows[0].cells[0].value).toBe("it's\\ok")
+  })
+})
+
+describe('dialect auto-detection', () => {
+  it('picks the dialect from the syntax', () => {
+    expect(parseWithDialect('INSERT INTO `t` (`a`) VALUES (1);', 'auto').dialect).toBe('mysql')
+    expect(parseWithDialect('INSERT INTO [dbo].[t] ([a]) VALUES (N\'x\')', 'auto').dialect).toBe('tsql')
+    expect(parseWithDialect("INSERT INTO t (a) VALUES (E'x\\n');", 'auto').dialect).toBe('postgres')
+    expect(parseWithDialect("INSERT INTO t (a) VALUES ('2020-01-01'::date);", 'auto').dialect).toBe('postgres')
+  })
+  it('falls back to SQL Server with a warning for plain SQL, and honours an explicit choice', () => {
+    const r = parseWithDialect("INSERT INTO t (a) VALUES (1);", 'auto')
+    expect(r.dialect).toBe('tsql')
+    expect(r.warnings.some((w) => /assumed/.test(w.message))).toBe(true)
+    expect(parseWithDialect("INSERT INTO t (a) VALUES ('a\\\\b');", 'mysql').statements[0].rows[0].cells[0].value).toBe('a\\b')
+  })
+  it('reports errors from the best attempt when nothing parses', () => {
+    expect(parseWithDialect("INSERT INTO t (a) VALUES (1,,2);", 'auto').errors[0].message).toMatch(/Empty value/)
+  })
+})
+
+import { Layout } from '../src/grid/layout'
+import { navigate, type Sel } from '../src/grid/navigation'
+
+describe('grid layout', () => {
+  const L = new Layout([100, 50, 200, 80], 26, 30, 56)
+  it('finds columns and visible ranges', () => {
+    expect([0, 99, 100, 149, 150, 349, 350, 429].map((x) => L.colAt(x))).toEqual([0, 0, 1, 1, 2, 2, 3, 3])
+    expect(L.colAt(-1)).toBe(-1)
+    expect(L.colAt(430)).toBe(-1)
+    expect(L.visibleCols(0, 56 + 150)).toEqual([0, 1])
+    expect(L.visibleCols(0, 56 + 160)).toEqual([0, 2]) // column 2 is partly visible
+    expect(L.visibleCols(120, 56 + 200)).toEqual([1, 2])
+    expect(L.visibleRows(0, 30 + 26 * 4, 100)).toEqual([0, 3])
+    expect(L.visibleRows(52, 30 + 26 * 4, 100)).toEqual([2, 5])
+    expect(L.visibleRows(0, 300, 0)).toEqual([0, -1])
+  })
+  it('reveals a cell with the smallest possible scroll', () => {
+    // viewport shows data x 0..200 and rows 0..3 (4 rows)
+    const v = [56 + 200, 30 + 26 * 4] as const
+    expect(L.reveal(0, 1, 0, 0, ...v)).toEqual({ left: 0, top: 0 }) // already visible
+    expect(L.reveal(0, 2, 0, 0, ...v)).toEqual({ left: 150, top: 0 }) // wider than view: align left edge
+    expect(L.reveal(3, 0, 0, 0, ...v)).toEqual({ left: 0, top: 0 }) // last fully visible row
+    expect(L.reveal(4, 0, 0, 0, ...v)).toEqual({ left: 0, top: 26 }) // one row down = scroll ONE row
+    expect(L.reveal(0, 0, 150, 78, ...v)).toEqual({ left: 0, top: 0 })
+  })
+})
+
+describe('grid navigation', () => {
+  const d = { rows: 5, cols: 3, page: 2 }
+  const at = (r: number, c: number): Sel => ({ active: { r, c }, anchor: { r, c } })
+  const k = (shift = false, ctrl = false) => ({ shift, ctrl })
+  it('moves with arrows and clamps at the edges', () => {
+    expect(navigate(at(1, 1), 'ArrowDown', k(), d)!.active).toEqual({ r: 2, c: 1 })
+    expect(navigate(at(0, 0), 'ArrowUp', k(), d)!.active).toEqual({ r: 0, c: 0 })
+    expect(navigate(at(4, 2), 'ArrowRight', k(), d)!.active).toEqual({ r: 4, c: 2 })
+  })
+  it('Tab walks across the row, wraps to the next row, Shift+Tab goes back', () => {
+    expect(navigate(at(0, 2), 'Tab', k(), d)!.active).toEqual({ r: 1, c: 0 })
+    expect(navigate(at(1, 0), 'Tab', k(true), d)!.active).toEqual({ r: 0, c: 2 })
+    expect(navigate(at(4, 2), 'Tab', k(), d)!.active).toEqual({ r: 4, c: 2 })
+  })
+  it('Enter goes down, Shift+Enter up; Shift+arrows extend and keep the anchor', () => {
+    expect(navigate(at(1, 1), 'Enter', k(), d)!.active).toEqual({ r: 2, c: 1 })
+    expect(navigate(at(1, 1), 'Enter', k(true), d)!.active).toEqual({ r: 0, c: 1 })
+    const s = navigate(navigate(at(1, 1), 'ArrowDown', k(true), d)!, 'ArrowRight', k(true), d)!
+    expect(s.anchor).toEqual({ r: 1, c: 1 })
+    expect(s.active).toEqual({ r: 2, c: 2 })
+  })
+  it('Ctrl/Home/End/Page keys jump, other keys are ignored', () => {
+    expect(navigate(at(2, 1), 'ArrowDown', k(false, true), d)!.active).toEqual({ r: 4, c: 1 })
+    expect(navigate(at(2, 1), 'Home', k(false, true), d)!.active).toEqual({ r: 0, c: 0 })
+    expect(navigate(at(2, 1), 'End', k(), d)!.active).toEqual({ r: 2, c: 2 })
+    expect(navigate(at(0, 0), 'PageDown', k(), d)!.active).toEqual({ r: 2, c: 0 })
+    expect(navigate(at(0, 0), 'a', k(), d)).toBeNull()
+  })
+})

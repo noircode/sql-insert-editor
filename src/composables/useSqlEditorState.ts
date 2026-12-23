@@ -1,8 +1,8 @@
 import { computed, ref, shallowRef } from 'vue'
-import { parseInserts, newId } from '../core/parser'
+import { parseWithDialect, newId } from '../core/parser'
 import { serializeAll, valuesEqual } from '../core/serializer'
 import { NULL_VALUE, displayText, parseEditorText } from '../core/valueEdit'
-import type { EditableRow, InsertStatement, ParseIssue, SerializeOptions, SqlValue } from '../core/types'
+import type { Dialect, EditableRow, InsertStatement, ParseIssue, SerializeOptions, SqlValue } from '../core/types'
 
 export interface CellEdit {
   stmt: number
@@ -33,6 +33,10 @@ export function useSqlEditorState() {
   /** Detected style of the last successful parse; the UI uses it as the default output style. */
   const sourceStyle = ref<'standard' | 'ssms'>('standard')
   const sawGo = ref(false)
+  /** What the user picked in the Dialect menu. */
+  const dialectChoice = ref<Dialect | 'auto'>('auto')
+  /** The dialect actually used for the last successful parse. */
+  const dialect = ref<Dialect>('tsql')
   const past = shallowRef<readonly (readonly InsertStatement[])[]>([])
   const future = shallowRef<readonly (readonly InsertStatement[])[]>([])
   /** Bumped on any change (drives SQL regeneration). */
@@ -56,11 +60,12 @@ export function useSqlEditorState() {
 
   /** Parse the input editor. On errors the previous grid is kept and the errors are shown. */
   function parse(): boolean {
-    const r = parseInserts(inputSql.value, { mergeConsecutive: mergeSame.value })
+    const r = parseWithDialect(inputSql.value, dialectChoice.value, { mergeConsecutive: mergeSame.value })
     errors.value = r.errors
     warnings.value = r.warnings
     if (r.errors.length > 0) return false
     sourceStyle.value = r.sourceStyle
+    dialect.value = r.dialect
     sawGo.value = r.sawGo
     items.value = r.statements
     initial.value = r.statements
@@ -92,14 +97,20 @@ export function useSqlEditorState() {
     lastEditError.value = ''
     const byStmt = new Map<number, Map<number, Map<number, SqlValue>>>()
     let changed = 0
+    const lookups = new Map<number, Map<number, EditableRow>>() // built lazily: a 5,000-cell paste must not be O(n²)
+    const rowOf = (si: number, id: number) => {
+      let m = lookups.get(si)
+      if (!m) lookups.set(si, (m = new Map((items.value[si]?.rows ?? []).map((r) => [r.id, r]))))
+      return m.get(id)
+    }
     for (const e of edits) {
-      const row = items.value[e.stmt]?.rows.find((r) => r.id === e.rowId)
+      const row = rowOf(e.stmt, e.rowId)
       if (!row || e.col < 0 || e.col >= row.cells.length) continue
       const prev = (byStmt.get(e.stmt)?.get(e.rowId)?.get(e.col)) ?? row.cells[e.col]
       let next: SqlValue
       if (e.value) next = e.value
       else {
-        const r = parseEditorText(e.text ?? '', prev)
+        const r = parseEditorText(e.text ?? '', prev, items.value[e.stmt].dialect)
         if (!r.ok) {
           lastEditError.value = r.error
           continue
@@ -221,7 +232,7 @@ export function useSqlEditorState() {
   const generate = (opts: SerializeOptions = {}) => serializeAll(items.value, opts)
 
   return {
-    inputSql, items, errors, warnings, activeStmt, mergeSame, sourceStyle, sawGo, revision, gridRevision, lastEditError,
+    inputSql, items, errors, warnings, activeStmt, mergeSame, sourceStyle, sawGo, dialectChoice, dialect, revision, gridRevision, lastEditError,
     canUndo, canRedo, dirty, hasData,
     parse, clearAll, setCells, insertRow, duplicateRows, deleteRows, findReplace,
     undo, redo, reset, isModified, originalText, generate,

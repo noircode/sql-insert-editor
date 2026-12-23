@@ -2,6 +2,9 @@
  * Core data model. Cell values are SQL values, not JS strings:
  * the `kind` decides how a value is serialized back to SQL.
  */
+export type Dialect = 'tsql' | 'postgres' | 'mysql'
+export const DIALECT_LABEL: Record<Dialect, string> = { tsql: 'SQL Server', postgres: 'PostgreSQL', mysql: 'MySQL' }
+
 export type SqlValueKind = 'null' | 'string' | 'unicode' | 'number' | 'binary' | 'expression'
 
 export interface SqlValue {
@@ -24,6 +27,8 @@ export interface EditableRow {
 
 export interface InsertStatement {
   readonly id: number
+  /** Dialect the statement was parsed with; decides how edited values are quoted. */
+  readonly dialect: Dialect
   /** Table identifier exactly as written, e.g. `[MyDb].[dbo].[Order Details]`. */
   readonly tableRaw: string
   /** Column identifiers exactly as written; `null` when the INSERT had no column list. */
@@ -50,11 +55,14 @@ export interface ParseIssue {
 }
 
 export interface ParseOptions {
+  /** SQL dialect to parse with. Default 'tsql'. */
+  dialect?: Dialect
   /** Merge consecutive INSERTs that target the same table with the same columns into one grid. Default true. */
   mergeConsecutive?: boolean
 }
 
 export interface ParseResult {
+  dialect: Dialect
   /** 'ssms' when the input looks like SSMS "Generate Scripts" output: one row per INSERT, no INTO, no semicolons. */
   sourceStyle: 'standard' | 'ssms'
   /** True when `GO` batch separators were found in the input. */
@@ -74,6 +82,8 @@ export interface SerializeOptions {
   goSeparator?: boolean
   /** Split each statement into INSERTs of at most this many rows. `null`/0 = keep one INSERT. */
   rowsPerInsert?: number | null
+  /** Stop after this many rows in total (used for the on-screen preview of very large data). */
+  maxRows?: number
   /** Only emit rows whose id is in this set (statements with no matching rows are skipped). */
   onlyRowIds?: ReadonlySet<number> | null
 }
